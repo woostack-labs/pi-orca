@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 const binding = { provider: "fixture", model: "a", account: "a".repeat(32), bucket: "shared" };
+const claude = { ...binding, provider: "anthropic", model: "claude-haiku-4-5" };
 const start = 2_000_000_000_000;
 const reset = start + 60_000;
 
@@ -42,9 +43,17 @@ test("packed extension and pinned model-chain in independent Pi processes", asyn
       JSON.stringify({
         version: 1,
         chains: {
+          claude: [
+            { provider: "anthropic", model: claude.model, effort: "off" },
+            { provider: "fixture", model: "b", effort: "off" },
+          ],
           pair: ["a", "b"].map((model) => ({ provider: "fixture", model, effort: "off" })),
         },
-        fallbacks: { "fixture/a:off": "fixture/b:off", "other/a:off": "other/b:off" },
+        fallbacks: {
+          "fixture/a:off": "fixture/b:off",
+          "other/a:off": "other/b:off",
+          [`anthropic/${claude.model}:off`]: "fixture/b:off",
+        },
       }),
     );
   }
@@ -55,13 +64,19 @@ test("packed extension and pinned model-chain in independent Pi processes", asyn
   const dispatched: ChildProcess[] = [];
   function barrier(peers: ChildProcess[], child: ChildProcess) {
     peers.push(child);
-    if (peers.length === 2) for (const peer of peers) peer.send("go");
+    if (peers.length === 2) for (const peer of peers.splice(0)) peer.send("go");
   }
-  function run(route: keyof typeof homes, scenario = "ok", now = start, scope = binding) {
+  function run(
+    route: keyof typeof homes,
+    scenario = "ok",
+    now = start,
+    scope = binding,
+    resume = "",
+  ) {
     return new Promise<string[]>((resolve, reject) => {
       const child = fork(
         new URL("./peer.ts", import.meta.url),
-        [route, scenario, String(now), scope.provider],
+        [route, scenario, String(now), scope.provider, resume],
         {
           cwd: homes[route],
           timeout: 20_000,
@@ -78,7 +93,8 @@ test("packed extension and pinned model-chain in independent Pi processes", asyn
         else if (message === "settled") settled = true;
         else {
           calls.push((message as { model: string }).model);
-          if (scenario === "race" && calls.length === 1) barrier(dispatched, child);
+          if ((scenario === "race" || scenario === "corroborate") && calls.length === 1)
+            barrier(dispatched, child);
         }
       });
       child.on("exit", (code) => {
@@ -121,6 +137,50 @@ test("packed extension and pinned model-chain in independent Pi processes", asyn
       );
       assert.deepEqual(pair.flat().sort(), ["a", "b"]);
       assert.deepEqual(await run("mapped", "ok", reset + 1), ["a"]);
+    },
+  );
+  await t.test(
+    "Claude retries and a reopened session are one witness; unrelated failures do not count",
+    async () => {
+      const retried = ["a", "a", "a", "b"];
+      assert.deepEqual(await run("named", "limit", start, claude, "create"), retried);
+      assert.deepEqual(await run("mapped", "limit", start + 1000, claude, "open"), retried);
+      assert.deepEqual(await run("mapped", "rate", start + 2000, claude), retried);
+      assert.deepEqual(await run("named", "outage", start + 3000, claude), retried);
+      for (const other of [{ account: "b".repeat(32) }, { bucket: "another" }]) {
+        assert.deepEqual(
+          await run("mapped", "limit", start + 4000, { ...claude, ...other }),
+          retried,
+        );
+      }
+      assert.deepEqual(await run("mapped", "limit", start + 5000, claude), ["a", "b"]);
+      assert.deepEqual(await run("named", "ok", start + 5001, claude), ["b"]);
+      assert.deepEqual(await run("mapped", "api-key", start + 5001, claude), ["a"]);
+      assert.deepEqual(await run("mapped", "ok", reset + 4999, claude), ["b"]);
+      const pair = await Promise.all([
+        run("named", "race", reset + 5000, claude),
+        run("mapped", "race", reset + 5000, claude),
+      ]);
+      assert.deepEqual(pair.flat().sort(), ["a", "b"]);
+      assert.deepEqual(await run("mapped", "ok", reset + 5001, claude), ["a"]);
+    },
+  );
+  await t.test(
+    "concurrent Claude witnesses corroborate atomically; a crashed holder expires",
+    async () => {
+      const scope = { ...claude, bucket: "race" };
+      const pair = await Promise.all([
+        run("named", "corroborate", start, scope),
+        run("mapped", "corroborate", start, scope),
+      ]);
+      for (const calls of pair) {
+        assert.equal(calls[0], "a");
+        assert.equal(calls.at(-1), "b");
+      }
+      assert.deepEqual(await run("mapped", "ok", reset - 1, scope), ["b"]);
+      assert.deepEqual(await run("named", "crash", reset, scope), ["a"]);
+      assert.deepEqual(await run("mapped", "ok", reset + 59_999, scope), ["b"]);
+      assert.deepEqual(await run("named", "ok", reset + 60_000, scope), ["a"]);
     },
   );
   await t.test("a mapped failure holds a named target; a crashed probe expires", async () => {

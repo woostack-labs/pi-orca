@@ -1,6 +1,9 @@
 // A fresh offline SDK process. The parent sees only physical dispatch IDs and lifecycle markers.
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdirSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { anthropic } from "./anthropic.ts";
 import { join } from "node:path";
 import { mock } from "node:test";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
@@ -13,7 +16,9 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
-const [route, scenario, epoch, provider] = process.argv.slice(2);
+const [route, scenario, epoch, provider, resume] = process.argv.slice(2);
+const claude = provider === "anthropic";
+const racing = scenario === "race" || scenario === "corroborate";
 const cwd = process.cwd();
 const agentDir = getAgentDir();
 const settingsManager = SettingsManager.inMemory({
@@ -21,15 +26,26 @@ const settingsManager = SettingsManager.inMemory({
   retry: { enabled: true, maxRetries: 2, baseDelayMs: 1, provider: { maxRetries: 0 } },
   compaction: { enabled: false },
 });
+let attempts = 0;
+async function dispatch(model: string) {
+  const hold = ++attempts === 1 && racing ? once(process, "message") : undefined;
+  if (scenario === "crash" && model === "a") {
+    process.send!({ model }, () => process.exit(42));
+    return new Promise<never>(() => {});
+  }
+  process.send!({ model });
+  if (hold) await hold;
+}
 const modelRuntime = await ModelRuntime.create({
+  credentials: claude ? await anthropic(scenario, () => dispatch("a")) : undefined,
   authPath: join(agentDir, "auth.json"),
   modelsPath: null,
-  refreshOnCreate: false,
+  refreshOnCreate: claude,
+  allowModelNetwork: false,
 });
 
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-let attempts = 0;
-modelRuntime.registerProvider(provider, {
+modelRuntime.registerProvider(claude ? "fixture" : provider, {
   api: scenario === "other-api" ? "openai-completions" : "openai-codex-responses",
   apiKey: "fixture",
   baseUrl: "https://fixture.invalid",
@@ -43,14 +59,9 @@ modelRuntime.registerProvider(provider, {
     cost,
   })),
   streamSimple(model, _context, options) {
-    const first = ++attempts === 1;
-    const hold = first && scenario === "race" ? once(process, "message") : undefined;
+    const first = attempts === 0;
+    const sent = dispatch(model.id);
     const stream = createAssistantMessageEventStream();
-    if (scenario === "crash" && model.id === "a") {
-      process.send!({ model: model.id }, () => process.exit(42));
-      return stream;
-    }
-    process.send!({ model: model.id });
     const failures: Record<string, string> = {
       confirmed: "usage_limit_reached",
       unverified: "usage_limit_reached",
@@ -71,7 +82,7 @@ modelRuntime.registerProvider(provider, {
       usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
     };
     void (async () => {
-      if (hold) await hold;
+      await sent;
       if (error) {
         await options?.onProviderStreamEvent?.(
           {
@@ -105,15 +116,28 @@ const loader = new DefaultResourceLoader({
 await loader.reload();
 assert.equal(loader.getExtensions().errors.length, 0);
 assert.equal(loader.getExtensions().extensions.length, 2);
+function manager() {
+  if (!resume) return SessionManager.inMemory(cwd);
+  const dir = join(tmpdir(), "resume");
+  mkdirSync(dir, { recursive: true });
+  const [file] = readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
+  const manager = file
+    ? SessionManager.open(join(dir, file), dir)
+    : SessionManager.create(cwd, dir, { id: "fixture" });
+  assert.equal(manager.getSessionId(), "fixture");
+  assert.equal(Boolean(file), resume === "open");
+  return manager;
+}
+const primary = modelRuntime.getModel(provider, claude ? "claude-haiku-4-5" : "a")!;
 const { session } = await createAgentSession({
   cwd,
   agentDir,
   resourceLoader: loader,
   modelRuntime,
   settingsManager,
-  model: modelRuntime.getModel(provider, "a")!,
+  model: primary,
   thinkingLevel: "off",
-  sessionManager: SessionManager.inMemory(cwd),
+  sessionManager: manager(),
   tools: [],
 });
 let errors = 0;
@@ -124,9 +148,11 @@ try {
       errors++;
     },
   });
-  if (route === "named") await session.setModel(modelRuntime.getModel("chain", "pair")!);
+  if (route === "named")
+    await session.setModel(modelRuntime.getModel("chain", claude ? "claude" : "pair")!);
+  else if (resume) await session.setModel(primary);
   mock.timers.enable({ apis: ["Date"], now: Number(epoch) });
-  if (scenario === "race") {
+  if (racing) {
     const start = once(process, "message");
     process.send!("ready");
     await start;

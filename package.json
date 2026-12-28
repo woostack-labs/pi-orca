@@ -1,0 +1,41 @@
+{
+  "name": "pi-orca",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Share Codex resets and corroborated Claude cooldowns between local Pi processes in Orca.",
+  "keywords": [
+    "pi-extension",
+    "pi-package"
+  ],
+  "files": [
+    "index.ts",
+    "src"
+  ],
+  "type": "module",
+  "scripts": {
+    "lint": "oxlint --deny-warnings index.ts src test",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-concurrency=2 test/*.test.ts",
+    "check": "npm run lint && npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
+    "@howarewoo/pi-model-chain": "https://codeload.github.com/woostack-labs/pi-model-chain/tar.gz/7b9f791823dbb39604517a7f56f2c098abce70d4",
+    "@types/node": "26.6.12",
+    "oxlint": "1.99.0",
+    "typescript": "7.1.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
